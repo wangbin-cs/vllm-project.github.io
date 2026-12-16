@@ -111,9 +111,9 @@ OneTrans 将用户的每次交互编码成一段 token 序列，前面是描述�
 
 ![Host Cache Manager 负责分配空间和返回页面偏移量。各个 Worker 直接在 Shared host RAM 和本地 HBM 之间读写 KV。](/assets/figures/vllm-gr-production-serving-cn/hostram.svg)
 
-**调度器只等查询结果。** 在典型的 LLM 推理场景下，vLLM 可以把 KV 加载放到后台，等数据传输完成后再调度这条请求。实时召回对延迟更敏感，多等一轮调度的代价较高。
+**Scheduler 只等查询结果。** 在典型的 LLM 推理场景下，vLLM 可以把 KV 加载放到后台，等数据传输完成后再调度这条请求。实时召回对延迟更敏感，多等一轮调度的代价较高。
 
-我们调整了 vLLM-GR 的调度逻辑。调度器先查本地 HBM，再到共享缓存中查询剩余的前缀。整个过程中，调度器只需短暂等待 Host Cache Manager 返回命中的 chunk ID 和偏移量。拿到结果后，Worker 就可以开始 prefill，边计算边逐层异步加载 KV。
+我们调整了 vLLM-GR 的调度逻辑。Scheduler 先查本地 HBM，再到共享缓存中查询剩余的前缀。整个过程中，Scheduler 只需短暂等待 Host Cache Manager 返回命中的 chunk ID 和偏移量。拿到结果后，Worker 就可以开始 prefill，边计算边逐层异步加载 KV。
 
 **逐层异步加载 KV。** 以下图为例，A 页已在本地 HBM 中，B、C 两页命中共享缓存。Worker 在独立的 CUDA stream 上，按模型层的顺序将 B、C 两页的 KV 从主机内存拷贝到 GPU（H2D）。
 
