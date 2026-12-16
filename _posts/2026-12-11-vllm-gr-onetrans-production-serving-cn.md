@@ -2,7 +2,7 @@
 layout: post
 title: "vLLM-GR in Production: Serving OneTrans at TikTok"
 author: "TikTok-Global E-commerce + vLLM-GR Team"
-summary: "以 TikTok 电商的 OneTrans 在线召回为例，介绍 vLLM-GR 在推理链路、组批、缓存和模型热更新上的设计。"
+summary: "以 TikTok 电商的 OneTrans 在线召回为例，介绍 vLLM-GR 在推理链路、组批、缓存以及 Checkpoint 和 Trie 树热更新上的设计。"
 image: /assets/figures/2026-11-24-vllm-gr-announcement/vLLM-GR.jpg
 social_image: /assets/figures/2026-11-24-vllm-gr-announcement/vLLM-GR.jpg
 tags:
@@ -13,7 +13,7 @@ tags:
 
 在[上一篇博客](https://vllm.ai/blog/2026-11-24-vllm-gr-announcement)中，我们介绍了面向生成式推荐的推理引擎 vLLM-GR。本文以 TikTok 电商的 OneTrans 在线召回为例，介绍我们在 vLLM-GR 中为在线搜推场景做的几项关键设计。
 
-为了在严格的延迟约束下提高吞吐量，我们优化了前端与推理引擎之间的数据传输，通过组批提高 GPU 利用率，并结合请求路由和多级缓存减少重复计算。文章还会介绍过载保护、近线兜底，以及模型权重和商品目录的在线热更新。
+为了在严格的延迟约束下提高吞吐量，我们优化了前端与推理引擎之间的数据传输，通过组批提高 GPU 利用率，并结合请求路由和多级缓存减少重复计算。文章还会介绍过载保护、近线兜底，以及 Checkpoint 和 Trie 树的在线热更新。
 
 ## 1. OneTrans 的召回任务
 
@@ -27,7 +27,7 @@ OneTrans 将用户的每次交互编码成一段 token 序列，前面是描述�
 
 ## 2. 整体在线推理架构
 
-![在线 SID 召回架构。Proxy 负责路由和近线兜底，副本内的 GPU 共享缓存，Sidecar 负责更新模型和商品目录。](/assets/figures/vllm-gr-production-serving/online_serving.svg)
+![在线 SID 召回架构。Proxy 负责路由和近线兜底，副本内的 GPU 共享缓存，Sidecar 负责更新 Checkpoint 和 Trie 树。](/assets/figures/vllm-gr-production-serving/online_serving.svg)
 
 收到请求后，Proxy 根据用户 ID 做一致性哈希，尽量把同一用户的请求发往同一个服务副本，方便复用已缓存的召回结果和前缀 KV。如果首选副本负载过高，Proxy 会在限定的流量比例内做二次负载均衡。如果 Batcher 因过载拒绝请求，或 RPC 调用失败，Proxy 还可以用近线任务提前算好的候选结果兜底。
 
@@ -142,26 +142,26 @@ OneTrans 将用户的每次交互编码成一段 token 序列，前面是描述�
 
 压测时，我们在流量峰值同时重启了所有服务副本。计入近线兜底返回的结果后，整个恢复期间的请求成功率始终保持在较高水平。随着副本陆续恢复、缓存逐步预热，**走近线兜底的请求占比在几分钟内从接近 100% 降至接近零**。
 
-### 3.4 模型与商品目录的在线热更新
+### 3.4 Checkpoint 与 Trie 树的在线热更新
 
-电商场景下，商品随时可能上架或下架，约束召回结果的前缀树（Trie）也要及时更新。我们通过 Sidecar 分别校验和更新模型权重与商品目录，两条更新流程可以独立执行。
+电商场景下，商品随时可能上架或下架，用于约束召回结果的 Trie 树也要及时更新。我们通过 Sidecar 分别校验和更新 Checkpoint 与 Trie 树，两条更新流程可以独立执行。
 
-- **模型权重滚动更新。** 每次只更新一个 Worker。这个 Worker 先处理完在途请求，再加载新权重，随后重新接收请求。其余 Worker 在此期间正常处理请求。
-- **商品目录 Trie 并行更新。** 所有 Worker 边处理请求边更新 Trie。每个 Worker 先把新 Trie 加载到独立的缓冲区，再通过原子操作切换到新 Trie。考虑到 GPU 上可能还有操作正在读取旧 Trie，Worker 会延迟回收旧缓冲区。
+- **Checkpoint 滚动更新。** 每次只更新一个 Worker。这个 Worker 先处理完在途请求，再加载新版本的 Checkpoint，随后重新接收请求。其余 Worker 在此期间正常处理请求。
+- **Trie 树并行更新。** 所有 Worker 在处理请求的同时并行更新 Trie 树。每个 Worker 先把新版 Trie 树加载到独立的缓冲区，再原子切换到新缓冲区。由于 GPU 上的在途请求可能仍在读取旧版 Trie 树，Worker 会延迟回收旧缓冲区。
 
 我们把文件系统、发布策略和单个 Worker 的更新流程都做成了可插拔组件，便于适配不同的存储后端和部署方式。
 
 <div markdown="1" style="max-width: 560px; margin: 0 auto;">
 
-![模型权重逐个 Worker 滚动更新，商品目录 Trie 在所有 Worker 上并行更新。](/assets/figures/vllm-gr-production-serving/weight_update_sidecar_flow.svg)
+![Checkpoint 逐个 Worker 滚动更新，Trie 树在所有 Worker 上并行更新。](/assets/figures/vllm-gr-production-serving/weight_update_sidecar_flow.svg)
 
 </div>
 
-**更新期间的缓存一致性。** 滚动更新时，一部分 Worker 已经加载了新权重，另一部分还在用旧权重处理请求。三层缓存分别按以下方式处理版本切换。
+**更新期间的缓存一致性。** 滚动更新期间，部分 Worker 已加载新版 Checkpoint，其余 Worker 仍使用旧版 Checkpoint 处理请求。三层缓存分别按以下方式处理版本切换。
 
-- **结果缓存。** 模型权重版本和 Trie 版本共同决定结果缓存的版本。只要其中一个发生变化，Batcher 感知到新版本后，旧的缓存结果就不再命中。
-- **本地 HBM KV 缓存。** Worker 在加载新权重前清空本地 KV 缓存。
-- **Shared host RAM KV 缓存。** 不同版本的模型权重对应不同的缓存命名空间。新旧版本的 KV 可以同时保留，各个 Worker 只会命中对应版本的 KV。
+- **结果缓存。** 结果缓存的版本由 Checkpoint 和 Trie 树的版本共同决定。只要其中一个发生变化，Batcher 感知到新版本后，旧的缓存结果就不再命中。
+- **本地 HBM KV 缓存。** Worker 在加载新版 Checkpoint 前清空本地 KV 缓存。
+- **Shared host RAM KV 缓存。** 不同版本的 Checkpoint 对应不同的缓存命名空间。新旧版本的 KV 可以同时保留，各个 Worker 只会命中对应版本的 KV。
 
 ## 4. 生产实践中的推理效率
 
