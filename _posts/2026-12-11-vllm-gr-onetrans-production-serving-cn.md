@@ -37,17 +37,17 @@ Proxy 根据用户 ID，通过一致性哈希选择服务副本。同一用户�
 
 为了最大化吞吐量，LLM 推理服务通常将 API 前端和 EngineCore 部署在不同进程中。GPU 执行当前批次时，前端可以准备下一批请求，但每个批次都要承担一次跨进程往返的开销。搜推服务需要在严格的尾延迟约束下保持高吞吐。一次召回请求可能携带数千个 token ID，生成候选结果却只需要几个解码步骤。因此，解析输入并将其交给引擎就可能占用相当一部分延迟预算。
 
-**使用 gRPC 传输紧凑编码的输入和输出。** vLLM-GR 从三个方面降低推理链路的开销。
+**gRPC with packed inputs and outputs.** vLLM-GR 从三个方面降低推理链路的开销。
 
-- **输入编码。** 前端通过零拷贝的 NumPy 视图读取紧凑存储的 token ID，既无需为每个 token 创建一个 Python 对象，也省去了后续从列表到张量的拷贝。
-- **输出编码。** 当束搜索的束宽较大时，逐个为候选结果构造 Python 对象并序列化，开销尤其大。一个批次包含 4 个请求，每个请求返回 1,000 个候选结果，就需要构造 4,000 个这样的对象。vLLM-GR 以连续的二进制数组返回 token ID 和分数，省去了逐个构造候选对象和将 token 还原为文本的开销。
+- **Packed inputs.** 前端通过零拷贝的 NumPy 视图直接读取二进制缓冲区中的 token ID，既无需为每个 token 创建一个 Python 对象，也省去了后续从列表到张量的拷贝。
+- **Packed outputs.** 当束搜索的束宽较大时，逐个为候选结果构造 Python 对象并序列化，开销尤其大。一个批次包含 4 个请求，每个请求返回 1,000 个候选结果，就需要构造 4,000 个这样的对象。vLLM-GR 以连续的二进制数组返回 token ID 和分数，省去了逐个构造候选对象和将 token 还原为文本的开销。
 - **协议开销。** gRPC 接口通过 Protobuf 的二进制字段传输这些数组，省去了输入端的 JSON 解析和输出端的 JSON 序列化。
 
 我们在单张 H20 上使用随机初始化的 Qwen3-MoE 模型进行基准测试。每批 4 个请求，每个请求输入 4K 个 token，返回 1,000 个候选结果。客户端平均往返延迟从 **HTTP/JSON 的 152 ms 降至 gRPC 的 114 ms**。计时从客户端发送已编码的请求开始，到收到完整响应为止。两条链路均使用独立的 EngineCore 进程。
 
 **进程内执行。** 前端在同一进程内直接调用 EngineCore，省去了提交请求和取回结果时的跨进程往返。我们估计，这可以将**平均延迟再降低 2 ms**。
 
-![HTTP/JSON 链路先构造 Python 列表，跨进程发送批次，再将 token 拷贝到 CPU 张量中，并为每个候选结果序列化一个 JSON 对象。优化后的 gRPC 链路使用 NumPy 视图，在进程内调用 EngineCore，并以紧凑数组返回 token ID 和分数。两条链路都会将输入传到 GPU 上执行预填充和束搜索。](/assets/figures/vllm-gr-production-serving/serving-path.svg)
+![HTTP/JSON 链路先构造 Python 列表，跨进程发送批次，再将 token 拷贝到 CPU 张量中，并为每个候选结果序列化一个 JSON 对象。优化后的 gRPC 链路使用 NumPy 视图，在进程内调用 EngineCore，并以连续的二进制数组返回 token ID 和分数。两条链路都会将输入传到 GPU 上执行预填充和束搜索。](/assets/figures/vllm-gr-production-serving/serving-path.svg)
 
 ### 3.2 高效批处理与过载保护
 
