@@ -21,13 +21,13 @@ TikTok 电商通过同一个 **OneTrans** 基础模型，统一召回商品、�
 
 OneTrans 将用户的每次交互编码成一段 token 序列，前面是描述交互上下文的 token，后面是商品的语义 ID（Semantic ID，简称 SID）。模型采用六层 Decoder-only Transformer，训练目标是预测序列中的下一个 token。业务侧还可以在输入中加入一个 CoT token，用来指定召回目标，比如侧重相关性，或鼓励用户探索新内容。
 
-![OneTrans 的输入和模型结构。每次交互包含上下文 token 和商品 SID，业务侧可在请求中加入 CoT token。六层解码器均采用分组查询注意力和稀疏 MoE，模型还配有三个 SID 输出头。](/assets/figures/vllm-gr-production-serving-cn/onetrans.png)
+![OneTrans 的输入和模型结构。每次交互包含上下文 token 和商品 SID，业务侧可在请求中加入 CoT token。六层解码器均采用分组查询注意力和稀疏 MoE，模型还配有三个 SID 输出头。](/assets/figures/vllm-gr-production-serving-cn/onetrans.svg)
 
 一次典型的召回请求包含 **约 4,000 个输入 token**。OneTrans 先对历史序列做一次 prefill，再通过 beam search 生成商品 SID。每个 SID 只有三个 token，但每一步都会保留大量候选路径。因此，只需三步解码，就能召回 **约 1,000 个符合商品目录约束的候选**，并给出各自的分数。
 
 ## 2. 整体在线推理架构
 
-![在线 SID 召回架构。Proxy 负责路由和近线兜底，副本内的 GPU 共享缓存，Sidecar 负责更新 Checkpoint 和 Trie 树。](/assets/figures/vllm-gr-production-serving-cn/online_serving.png)
+![在线 SID 召回架构。Proxy 负责路由和近线兜底，副本内的 GPU 共享缓存，Sidecar 负责更新 Checkpoint 和 Trie 树。](/assets/figures/vllm-gr-production-serving-cn/online_serving.svg)
 
 收到请求后，Proxy 根据用户 ID 做一致性哈希，尽量把同一用户的请求发往同一个服务副本，方便复用已缓存的召回结果和前缀 KV。如果首选副本负载过高，Proxy 会在限定的流量比例内做二次负载均衡。如果 Batcher 因过载拒绝请求，或 RPC 调用失败，Proxy 还可以用近线任务提前算好的候选结果兜底。
 
@@ -51,7 +51,7 @@ OneTrans 将用户的每次交互编码成一段 token 序列，前面是描述�
 
 **In-process execution.** 前端在同一进程内直接调用 EngineCore，省去了请求和结果在进程间传递时的序列化、反序列化和传输开销，**平均延迟再降低 2 ms**。
 
-![两条推理链路的对比。HTTP/JSON 链路需要构造 Python list、跨进程传递 batch、将 token ID 拷贝到 CPU tensor，并逐个序列化候选结果。优化后的链路使用 NumPy 视图、进程内调用和二进制数组。两条链路都会将输入传到 GPU 上执行 prefill 和 beam search。](/assets/figures/vllm-gr-production-serving-cn/serving-path.png)
+![两条推理链路的对比。HTTP/JSON 链路需要构造 Python list、跨进程传递 batch、将 token ID 拷贝到 CPU tensor，并逐个序列化候选结果。优化后的链路使用 NumPy 视图、进程内调用和二进制数组。两条链路都会将输入传到 GPU 上执行 prefill 和 beam search。](/assets/figures/vllm-gr-production-serving-cn/serving-path.svg)
 
 ### 3.2 高效组批和过载保护
 
@@ -72,9 +72,9 @@ OneTrans 将用户的每次交互编码成一段 token 序列，前面是描述�
 
 <div markdown="1" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); column-gap: 16px;">
 
-![成功 QPS 随请求发送速率的变化。](/assets/figures/vllm-gr-production-serving-cn/batcher-throughput.png)
+![成功 QPS 随请求发送速率的变化。](/assets/figures/vllm-gr-production-serving-cn/batcher-throughput.svg)
 
-![平均延迟和 P99 延迟随请求发送速率的变化。](/assets/figures/vllm-gr-production-serving-cn/batcher-latency.png)
+![平均延迟和 P99 延迟随请求发送速率的变化。](/assets/figures/vllm-gr-production-serving-cn/batcher-latency.svg)
 
 </div>
 
@@ -94,7 +94,7 @@ OneTrans 将用户的每次交互编码成一段 token 序列，前面是描述�
 2. **检测热点。** Proxy 跟踪各副本的在途请求数，结合各副本的相对负载和在途请求数的绝对值来确定过载阈值。首选副本的在途请求数超出阈值越多，Proxy 尝试分流的概率就越高。
 3. **限制分流比例。** 每次分流前，Proxy 都需要先拿到一个 token。拿到 token 后，Proxy 沿哈希环在限定范围内查找，选取第一个可用且负载未超过阈值的副本。如果拿不到 token，或在限定范围内找不到合适的副本，请求仍发往首选副本。
 
-![首选副本过载时，Proxy 获取分流 token，沿哈希环跳过热点副本，选择负载符合要求的副本。](/assets/figures/vllm-gr-production-serving-cn/hash.png)
+![首选副本过载时，Proxy 获取分流 token，沿哈希环跳过热点副本，选择负载符合要求的副本。](/assets/figures/vllm-gr-production-serving-cn/hash.svg)
 
 #### 跨 GPU 共享前缀 KV
 
@@ -109,7 +109,7 @@ OneTrans 将用户的每次交互编码成一段 token 序列，前面是描述�
 - **写入。** Worker 的后台线程先向 Host Cache Manager 申请空间，再把 KV 从 HBM 异步拷贝到共享内存。拷贝完成后，后台线程提交写入。
 - **读取。** 其他 Worker 向 Host Cache Manager 查询前缀。命中后，Worker 根据返回的偏移量，在自己的地址空间中定位对应的 KV 页，再将数据拷贝到本地 HBM。
 
-![Host Cache Manager 负责分配空间和返回页面偏移量。各个 Worker 直接在 Shared host RAM 和本地 HBM 之间读写 KV。](/assets/figures/vllm-gr-production-serving-cn/hostram.png)
+![Host Cache Manager 负责分配空间和返回页面偏移量。各个 Worker 直接在 Shared host RAM 和本地 HBM 之间读写 KV。](/assets/figures/vllm-gr-production-serving-cn/hostram.svg)
 
 **调度器只等查询结果。** 在典型的 LLM 推理场景下，vLLM 可以把 KV 加载放到后台，等数据传输完成后再调度这条请求。实时召回对延迟更敏感，多等一轮调度的代价较高。
 
@@ -121,7 +121,7 @@ OneTrans 将用户的每次交互编码成一段 token 序列，前面是描述�
 
 为避免 H2D 完成前页面被覆盖，Host Cache Manager 会在每次查询命中后留出一段保护期。即使页面被淘汰，这段内存也要等保护期结束后才能复用。vLLM-GR 会检查 H2D 是否在保护期内完成。非预期情况下，如果传输超时，系统会重新计算受影响的前缀。
 
-![A 页直接复用本地 KV。B、C 两页按层执行异步 H2D，当前层的 attention 计算与后续层的 KV 传输可以并行。](/assets/figures/vllm-gr-production-serving-cn/scheduler-host-kv-restore.png)
+![A 页直接复用本地 KV。B、C 两页按层执行异步 H2D，当前层的 attention 计算与后续层的 KV 传输可以并行。](/assets/figures/vllm-gr-production-serving-cn/scheduler-host-kv-restore.svg)
 
 **从 Shared host RAM 加载 KV 的开销。** 我们在单张 H20 上做了分档测试，每个 KV 页包含 128 个 token。命中的前缀长度相同时，相比直接命中本地 HBM，从 Shared host RAM 加载 KV 的额外开销平均为每个 batch **0.27–3.85 ms**。
 
@@ -153,7 +153,7 @@ OneTrans 将用户的每次交互编码成一段 token 序列，前面是描述�
 
 <div markdown="1" style="max-width: 560px; margin: 0 auto;">
 
-![Checkpoint 逐个 Worker 滚动更新，Trie 树在所有 Worker 上并行更新。](/assets/figures/vllm-gr-production-serving-cn/weight_update_sidecar_flow.png)
+![Checkpoint 逐个 Worker 滚动更新，Trie 树在所有 Worker 上并行更新。](/assets/figures/vllm-gr-production-serving-cn/weight_update_sidecar_flow.svg)
 
 </div>
 
