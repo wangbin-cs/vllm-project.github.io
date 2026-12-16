@@ -2,7 +2,7 @@
 layout: post
 title: "vLLM-GR 如何支撑 TikTok OneTrans 的在线推理"
 author: "TikTok-Global E-commerce + vLLM-GR Team"
-summary: "介绍 TikTok 如何使用 vLLM-GR 为 OneTrans 提供实时商品召回服务，以及其中的关键设计。"
+summary: "以 TikTok 电商的 OneTrans 在线召回为例，介绍 vLLM-GR 在推理链路、组批、缓存和模型热更新上的设计。"
 image: /assets/figures/2026-11-24-vllm-gr-announcement/vLLM-GR.jpg
 social_image: /assets/figures/2026-11-24-vllm-gr-announcement/vLLM-GR.jpg
 tags:
@@ -11,143 +11,168 @@ tags:
   - performance
 ---
 
-在[第一篇 vLLM-GR 博客](https://vllm.ai/blog/2026-11-24-vllm-gr-announcement)中，我们介绍了这款面向生成式推荐的推理引擎。本文以 TikTok 生产环境中的 OneTrans 在线推理为例，介绍我们在 vLLM-GR 服务链路上的几项设计，包括如何降低请求处理开销、如何通过路由提高前缀缓存复用率，以及如何在批处理过程中实现过载保护。我们还会介绍如何在服务持续处理请求的同时更新模型权重和商品目录。
+在[上一篇博客](https://vllm.ai/blog/2026-11-24-vllm-gr-announcement)中，我们介绍了面向生成式推荐的推理引擎 vLLM-GR。本文以 TikTok 电商的 OneTrans 在线召回为例，介绍我们在 vLLM-GR 中为搜推场景做的几项关键设计。
+
+为了在严格的延迟约束下提高吞吐量，我们优化了前端与推理引擎之间的数据传输，通过组批提高 GPU 利用率，并结合请求路由和多级缓存减少重复计算。文章还会介绍过载保护、近线兜底，以及模型权重和商品目录的在线热更新。
 
 ## 1. OneTrans 的召回任务
 
-TikTok 电商使用 **OneTrans** 基础模型进行候选召回。一个模型就能覆盖商品、短视频和直播三种电商内容形态。模型根据用户的历史行为和当前请求的上下文，召回候选内容，供下游排序。下文以商品 SID 召回为例。
+TikTok 电商通过同一个 **OneTrans** 基础模型，统一召回商品、短视频和直播三类内容。给定用户的历史行为和当前请求的上下文，OneTrans 会召回一批候选，交给下游排序。下文以商品 SID 召回为例。
 
-OneTrans 将用户的每次交互编码为一组上下文 token，后面紧跟由三个 token 组成的商品语义 ID（Semantic ID，SID）。模型采用六层纯解码器 Transformer，学习预测序列中的下一个 token。应用侧还可以传入一个可选的 CoT token，引导模型侧重不同的召回目标，例如提高相关性或帮助用户发现新内容。
+OneTrans 将用户的每次交互编码成一段 token 序列，前面是描述交互上下文的 token，后面是商品的语义 ID（Semantic ID，简称 SID）。模型采用六层 Decoder-only Transformer，训练目标是预测序列中的下一个 token。业务侧还可以在输入中加入一个 CoT token，用来指定召回目标，比如侧重相关性，或鼓励用户探索新内容。
 
-![OneTrans 的输入包含上下文 token、SID token 和可选的 CoT token。六层解码器均采用分组查询注意力和稀疏 MoE，模型还配有三个 SID 输出头。](/assets/figures/vllm-gr-production-serving/onetrans.svg)
+![OneTrans 的输入和模型结构。每次交互包含上下文 token 和商品 SID，业务侧可在请求中加入 CoT token。六层解码器均采用分组查询注意力和稀疏 MoE，模型还配有三个 SID 输出头。](/assets/figures/vllm-gr-production-serving/onetrans.svg)
 
-一个典型请求包含**约 4,000 个输入 token**。OneTrans 只需对历史序列做一次预填充（prefill），随后用较大的束宽进行束搜索（beam search），生成 SID 的三个 token，返回**约 1,000 个带分数且符合商品目录约束的候选结果**。
+一次典型的召回请求包含 **约 4,000 个输入 token**。OneTrans 先对历史序列做一次 prefill，再通过 beam search 生成商品 SID。每个 SID 只有三个 token，但每一步都会保留大量候选路径。因此，只需三步解码，就能召回 **约 1,000 个符合商品目录约束的候选**，并给出各自的分数。
 
 ## 2. 整体在线推理架构
 
-![在线 SID 召回架构包含多 GPU 服务副本、共享缓存、近线兜底，以及负责更新模型和商品目录的 Sidecar。](/assets/figures/vllm-gr-production-serving/online_serving.svg)
+![在线 SID 召回架构。Proxy 负责路由和近线兜底，副本内的 GPU 共享缓存，Sidecar 负责更新模型和商品目录。](/assets/figures/vllm-gr-production-serving/online_serving.svg)
 
-Proxy 根据用户 ID，通过一致性哈希选择服务副本。同一用户的后续请求就有机会复用同一台主机上缓存的结果和前缀。当首选副本负载较高时，会做二次的负载均衡，Proxy 可以在分流预算允许的范围内选择其他副本。如果 Batcher 过载，或 RPC 调用失败，Proxy 可以使用近线任务预先计算的候选结果兜底。
+收到请求后，Proxy 根据用户 ID 做一致性哈希，尽量把同一用户的请求发往同一个服务副本，方便复用已缓存的召回结果和前缀 KV。如果首选副本负载过高，Proxy 会在限定的流量比例内做二次负载均衡。如果 Batcher 因过载拒绝请求，或 RPC 调用失败，Proxy 还可以用近线任务提前算好的候选结果兜底。
 
-每个服务副本运行一个 Batcher，每张 GPU 运行一个 vLLM-GR Worker。命中结果缓存时，Batcher 直接返回缓存结果。对于未命中的请求，Batcher 将它们组成多个批次，每个批次交给一个空闲的 Worker 处理。同一用户的请求可能落到副本内的不同 GPU 上。在生产环境中，我们通过共享主机内存，让不同 Worker 能够复用 KV cache block。
+每个服务副本部署一个 Batcher，每张 GPU 上运行一个 vLLM-GR Worker。Batcher 先查结果缓存，命中就直接返回。未命中的请求由 Batcher 组批，交给空闲的 Worker 执行。同一用户的请求即使落在副本内的不同 GPU 上，也能通过共享主机内存复用 KV cache block。
 
 ## 3. 在线推理的关键设计
 
 ### 3.1 低开销的推理链路
 
-为了最大化吞吐量，LLM 推理服务通常将 API 前端和 EngineCore 部署在不同进程中。GPU 执行当前批次时，前端可以准备下一批请求，但每个批次都要承担一次跨进程往返的开销。搜推服务需要在严格的尾延迟约束下保持高吞吐。一次召回请求可能携带数千个 token ID，生成候选结果却只需要几个解码步骤。因此，解析输入并将其交给引擎就可能占用相当一部分延迟预算。
+为了提高吞吐量，LLM 推理服务通常把 API 前端和 EngineCore 放在两个进程里。GPU 执行当前 batch 时，前端就能准备下一个 batch。不过，每个 batch 都要在两个进程之间往返一次。
 
-**gRPC with packed inputs and outputs.** vLLM-GR 从三个方面降低推理链路的开销。
+搜推服务对吞吐和尾延迟都有很高的要求。以 OneTrans 为例，一次请求要传入数千个 token ID，返回上千个候选，却只需几步解码。解析输入、跨进程通信和构造返回结果的开销，在端到端延迟中占比很高。
 
-- **Packed inputs.** 前端通过零拷贝的 NumPy 视图直接读取二进制缓冲区中的 token ID，既无需为每个 token 创建一个 Python 对象，也省去了后续从列表到张量的拷贝。
-- **Packed outputs.** 当束搜索的束宽较大时，逐个为候选结果构造 Python 对象并序列化，开销尤其大。一个批次包含 4 个请求，每个请求返回 1,000 个候选结果，就需要构造 4,000 个这样的对象。vLLM-GR 以连续的二进制数组返回 token ID 和分数，省去了逐个构造候选对象和将 token 还原为文本的开销。
-- **协议开销。** gRPC 接口通过 Protobuf 的二进制字段传输这些数组，省去了输入端的 JSON 解析和输出端的 JSON 序列化。
+**gRPC with packed inputs and outputs.** 我们在 vLLM-GR 的 gRPC 链路上做了三项优化。
 
-我们在单张 H20 上使用 Qwen3-MoE 模型进行基准测试。每批 4 个请求，每个请求输入 4K 个 token，返回 1,000 个候选结果。平均延迟从 **HTTP/JSON 的 152 ms 降至 gRPC 的 114 ms**。统计口径为 Client 端到端延迟（两条链路均采用独立的 EngineCore 进程）。
+- **Packed inputs.** 前端用 NumPy 视图直接读取二进制缓冲区中的 token ID，Worker 再基于同一块内存创建 CPU tensor。整个过程无需拷贝数据，也不用为每个 token 创建 Python 对象。
+- **Packed outputs.** 在大 beam 场景下，逐个构造 Python 对象并序列化的开销很高。以每批 4 个请求、每个请求返回 1,000 个候选为例，仅一个 batch 就要创建 4,000 个 Python 对象。vLLM-GR 直接用连续的二进制数组返回 token ID 和分数，省去了逐个创建对象和将 token 还原成文本的开销。
+- **协议开销。** gRPC 通过 Protobuf 的二进制字段传输这些数组，输入端无需解析 JSON，输出端也无需将结果序列化为 JSON。
+
+我们在单张 H20 上用 Qwen3-MoE 做了对比测试。每批 4 个请求，每个请求输入 4K 个 token，返回 1,000 个候选。平均延迟从 **HTTP/JSON 的 152 ms 降至 gRPC 的 114 ms**。统计口径为 Client 端到端延迟（两条链路均采用独立的 EngineCore 进程）。
 
 **In-process execution.** 前端在同一进程内直接调用 EngineCore，省去了请求和结果在进程间传递时的序列化、反序列化和传输开销，**平均延迟再降低 2 ms**。
 
-![HTTP/JSON 链路先构造 Python 列表，跨进程发送批次，再将 token 拷贝到 CPU 张量中，并为每个候选结果序列化一个 JSON 对象。优化后的 gRPC 链路使用 NumPy 视图，在进程内调用 EngineCore，并以连续的二进制数组返回 token ID 和分数。两条链路都会将输入传到 GPU 上执行预填充和束搜索。](/assets/figures/vllm-gr-production-serving/serving-path.svg)
+![两条推理链路的对比。HTTP/JSON 链路需要构造 Python list、跨进程传递 batch、将 token ID 拷贝到 CPU tensor，并逐个序列化候选结果。优化后的链路使用 NumPy 视图、进程内调用和二进制数组。两条链路都会将输入传到 GPU 上执行 prefill 和 beam search。](/assets/figures/vllm-gr-production-serving/serving-path.svg)
 
 ### 3.2 高效组批和过载保护
 
 #### 高效组批
 
-请求协议将组批所需的元数据与请求数据分开。Batcher 只反序列化轻量级的元数据，在组批时直接复用请求数据，避免额外拷贝。扣除排队时间后，Batcher 自身处理耗时的 P99 低于 1 ms。
+我们在协议层将组批所需的元数据与请求数据分开。Batcher 只反序列化少量元数据，组批时直接复用请求数据，无需额外拷贝。不计排队时间，Batcher 自身的 P99 处理耗时低于 1 ms。
 
-同一副本内的所有 GPU Worker 共用一个队列。当批次达到目标大小，或最早入队的请求等待时间达到阈值时，Batcher 就会将这一批请求交给最先空闲的 GPU Worker。同时每个 Worker 同一时间只处理一个批次。
+同一副本内的所有 GPU Worker 共享一个队列。一旦请求数达到目标 batch size，或最早入队的请求达到等待时限，Batcher 就把当前 batch 交给最先空闲的 Worker。每个 Worker 同一时间只处理一个 batch。
 
 #### 过载保护
 
-- **后进先出（LIFO）调度。** Batcher 优先处理最新到达的请求，保证过载情况下的吞吐/长尾稳定。
-- **按截止时间主动淘汰。** Batcher 从上游的超时预算中预留引擎执行所需的时间，主动清理已耗尽排队时间预算的请求。
+当请求大量积压时，队首的请求可能已经等了很久，即使立即开始推理也来不及在上游超时前返回。为了把算力留给有机会按时完成的请求，Batcher 采用了两项策略。
 
-在过载的情况下，LIFO 调度和主动淘汰可以有效保证基础服务能力，保障成功请求的平均延迟和 P99 延迟。在没有过载保护的测试中，P99 延迟迅速恶化，服务陷入不可用状态。随着队列不断增长，服务始终优先处理等待最久的请求，端到端延迟的大部分时间都花在了排队上。
+- **后进先出（LIFO）。** 优先处理新到达的请求，给模型推理留出更充足的时间。
+- **主动淘汰。** Batcher 从上游的超时预算中扣除引擎执行所需的时间，得到每个请求的最长排队时间。超过这个时限的请求会被直接移出队列。
+
+如下图所示，即使持续过载，这两项策略也能维持成功 QPS，并有效控制成功请求的平均延迟和 P99 延迟。在关闭过载保护的对照测试中，服务总是先处理最早入队的请求。队列越积越长，请求的大部分时间都花在排队上，P99 延迟迅速恶化，服务最终不可用。
 
 <div markdown="1" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); column-gap: 16px;">
 
-![不同请求发送速率下的成功 QPS。](/assets/figures/vllm-gr-production-serving/batcher-throughput.svg)
+![成功 QPS 随请求发送速率的变化。](/assets/figures/vllm-gr-production-serving/batcher-throughput.svg)
 
-![不同请求发送速率下的平均延迟和 P99 延迟。](/assets/figures/vllm-gr-production-serving/batcher-latency.svg)
+![平均延迟和 P99 延迟随请求发送速率的变化。](/assets/figures/vllm-gr-production-serving/batcher-latency.svg)
 
 </div>
 
-*压测配置为 1 个 Proxy、4 个 Batcher，每个 Batcher 对应 1 张 GPU。生产环境的上游超时时间为 200 ms。*
+*压测使用 1 个 Proxy 和 4 个 Batcher，每个 Batcher 对应 1 张 GPU。生产环境中，上游超时时间为 200 ms。*
 
 ### 3.3 多级缓存
 
 #### Bounded consistent hashing
 
-同一用户的下一次请求往往只在原有行为序列的末尾增加几个 token。把请求路由回同一个副本，模型就能复用已缓存的前缀，只计算新增的后缀。我们对用户 ID 做一致性哈希，以保持这种缓存局部性。
+同一用户连续发起两次请求，行为序列往往只在末尾多了几个 token。如果两次请求落到同一个副本，模型就有机会复用上一次的前缀 KV，只计算新增的部分。这也是我们按用户 ID 做一致性哈希的原因。
 
-固定映射也可能带来热点。某个副本接收的流量可能更大，或者处理请求的时间更长。在尾延迟约束下，单个热点副本就可能限制整个服务能承载的流量。为此，我们在 Proxy 中加入了二次负载均衡机制。
+但固定路由容易产生热点。有的副本收到的请求更多，有的副本处理单个请求耗时更长。在 P99 延迟约束下，即使其他副本还有余量，最忙的副本也可能先达到上限，进而限制整个服务的吞吐量。
 
-1. **选择首选副本。** 将用户 ID 映射到哈希环上。正常负载下，请求发往对应的首选副本。
-2. **热点检测。** Proxy 维护每个副本的在途请求数来判断热点。过载阈值包含绝对值和相对值。同时首选副本的在途请求数超出阈值越多，Proxy 尝试分流的概率就越高。
-3. **限制分流比例。** 同时我们限制了二次负载的比例。比例内，Proxy 沿哈希环扫描有限个位置，将请求发给找到的第一个可用且负载未超过阈值的副本。如果超过比例，或者没有找到合适的副本，请求仍由首选副本处理。
+为此，我们在一致性哈希的基础上增加了二次负载均衡，并限制参与分流的请求比例。
 
-![用户映射到的首选副本处于过载状态。Proxy 获取分流令牌后，沿哈希环选择符合条件的副本。](/assets/figures/vllm-gr-production-serving/hash.svg)
+1. **确定首选副本。** Proxy 将用户 ID 映射到哈希环上，正常情况下直接将请求发给首选副本。
+2. **检测热点。** Proxy 跟踪各副本的在途请求数，结合各副本的相对负载和在途请求数的绝对值来确定过载阈值。首选副本的在途请求数超出阈值越多，Proxy 尝试分流的概率就越高。
+3. **限制分流比例。** 每次分流前，Proxy 都需要先拿到一个令牌。拿到令牌后，Proxy 沿哈希环在限定范围内查找，选取第一个可用且负载未超过阈值的副本。如果拿不到令牌，或在限定范围内找不到合适的副本，请求仍发往首选副本。
+
+![首选副本过载时，Proxy 获取分流令牌，沿哈希环跳过热点副本，选择负载符合要求的副本。](/assets/figures/vllm-gr-production-serving/hash.svg)
 
 #### 跨 GPU 共享前缀 KV
 
-**同时复用结果和前缀。** 当用户行为序列和请求上下文都没有变化时，Batcher 可以直接返回缓存的候选结果和分数。当行为序列发生变化时，模型需要重新生成候选结果，但仍能复用未变部分的前缀 KV。
+**结果缓存和前缀缓存。** 如果用户行为序列和请求上下文都没变，Batcher 命中结果缓存后就可以直接返回候选和分数，无需执行推理。如果行为序列有更新，模型需要重新生成候选，但前缀中没变的部分仍可以复用上次计算的 KV。
 
-**按副本路由。** 将每个用户固定路由到一张 GPU 上可以保持缓存局部性，但在相同的延迟预算下，组批效率就会下降。所以我们只将用户路由到服务副本，GPU 之间共享 KV Cache。在我们的生产部署中，每个副本运行在一台配有多张 PCIe GPU 的主机上，卡间没有 NVLink 互连。我们通过共享主机内存，让不同 GPU 上的 Worker 都能访问同一份前缀 KV。
+**为什么只按副本做一致性哈希？** 将同一用户的请求固定到一张 GPU 上，后续请求就能复用这张卡上的 KV。但流量一旦按卡拆分，每张卡在相同时间内能拿到的请求就少了，组批效率也会随之下降。
 
-**本地 HBM 与共享主机内存。** 每张 GPU 将热点 KV cache block 保存在本地 HBM 中。主机上的共享缓存保存同一台主机内各个 Worker 写入的完整前缀页。所有 Worker 都映射同一段共享内存。后台写入线程先预留空间，再从 GPU 显存拷贝 KV，拷贝完成后提交写入。其他 Worker 随后就可以查询该前缀，利用返回的偏移量，在各自的共享内存映射中定位对应的页面。
+因此，我们只在副本层面做一致性哈希。副本内的 GPU 共享请求队列，哪张卡先空闲，就由哪张卡处理下一个 batch。这样一来，同一用户的两次请求就可能落在不同的 GPU 上。我们的生产环境中，每个副本部署在一台多卡服务器上，GPU 通过 PCIe 连接，卡间没有 NVLink。为了让不同 GPU 复用同一份 KV，我们在主机内存中增加了一层共享缓存。
 
-![所有 GPU Worker 都映射同一段主机内存。Host Cache Manager 为读写操作提供页面偏移量，Worker 直接在主机内存和 HBM 之间传输 KV。](/assets/figures/vllm-gr-production-serving/hostram.svg)
+**本地 HBM 和共享主机内存。** 每张 GPU 在本地 HBM 中缓存热点 KV cache block。同一台服务器上的所有 Worker 映射同一段共享内存，用来存放各个 Worker 写入的完整 KV 页。
 
-**调度时查询前缀。** 在典型的 LLM 推理场景中，vLLM 可以在后台恢复 KV，等传输完成后再调度请求。实时召回的延迟预算很难容纳额外一轮调度。检查本地 HBM 后，调度器只需短暂阻塞，查询主机缓存中匹配的块 ID（chunk ID）及其偏移量。随后，Worker 在同一次预填充中逐层异步恢复 KV。
+- **写入。** Worker 的后台线程先向 Host Cache Manager 申请空间，再把 KV 从 HBM 异步拷贝到共享内存。拷贝完成后，后台线程提交写入。
+- **读取。** 其他 Worker 向 Host Cache Manager 查询前缀。命中后，Worker 根据返回的偏移量，在自己的地址空间中定位对应的 KV 页，再将数据拷贝到本地 HBM。
 
-**逐层异步恢复。** 在下图的例子中，页面 A 已在 HBM 中，页面 B 和 C 位于共享主机内存中。Worker 在专用的 CUDA 流上逐层拷贝 B 和 C 的 KV。第一层的 KV 就绪后，Worker 就可以对新增后缀执行注意力计算，同时继续传输后续各层的 KV。对于支持 CUDA Graph 的 prefill 输入 shape，逐层等待机制在 CUDA Graph replay 时同样生效。
+![Host Cache Manager 负责分配空间和返回页面偏移量。各个 Worker 直接在共享主机内存和本地 HBM 之间读写 KV。](/assets/figures/vllm-gr-production-serving/hostram.svg)
 
-为了保护异步读取操作，每次查询后，Host Cache Manager 都会留出一段短暂的保护期。即使页面被淘汰，对应的内存也要等保护期结束后才能复用。vLLM-GR 会检查传输是否在安全时间窗口内完成。如果发生极少见的超时，系统会重新计算受影响的前缀。
+**调度器只等查询结果。** 在典型的 LLM 推理场景下，vLLM 可以把 KV 加载放到后台，等数据传输完成后再调度这条请求。实时召回对延迟更敏感，多等一轮调度的代价较高。
 
-![页面 A 命中本地 HBM。Worker 在计算新增后缀的注意力时，逐层从共享主机内存恢复页面 B 和 C 的 KV。](/assets/figures/vllm-gr-production-serving/scheduler-host-kv-restore.svg)
+我们调整了 vLLM-GR 的调度逻辑。调度器先查本地 HBM，再到共享缓存中查询剩余的前缀。整个过程中，调度器只需短暂等待 Host Cache Manager 返回命中的 chunk ID 和偏移量。拿到结果后，Worker 就可以开始 prefill，边计算边逐层异步加载 KV。
 
-**命中主机内存缓存的开销。** 我们在单张 H20 上测试，每个 KV 页包含 128 个 token。命中相同数量的 token 时，从共享主机内存恢复 KV 比直接命中本地 HBM 的 EngineCore 批次平均延迟高 **0.27–3.85 ms**。以历史序列长度为 4K 个 token、批大小为 4 的请求为例，未命中缓存时的延迟为 103.83 ms。历史前缀全部命中时，延迟降至 37.75 ms（共享主机内存）和 33.91 ms（本地 HBM）。计时范围包括预填充、束搜索解码（三步的束宽依次为 256、512 和 1,024）以及 Top-K 选择。
+**逐层异步加载 KV。** 以下图为例，A 页已在本地 HBM 中，B、C 两页命中共享缓存。Worker 在独立的 CUDA stream 上，按模型层的顺序将 B、C 两页的 KV 从主机内存拷贝到 GPU（H2D）。
 
-![单张 H20 上的 EngineCore 批次平均延迟。历史序列长度为 1K 和 4K 个 token，批大小为 1 至 4。每张子图均给出未命中缓存时的基线，并对比相同前缀命中率下本地 HBM 和共享主机内存的延迟。](/assets/figures/vllm-gr-production-serving/prefix-cache-latency.png)
+每层计算只需等待本层的 KV 就绪。第一层的 KV 就绪后，GPU 随即开始计算新增 token 在第一层的 attention，同时继续拷贝后续层的 KV。对于支持 CUDA Graph 的 prefill 输入 shape，逐层等待机制在 CUDA Graph replay 时同样生效。
+
+为避免 H2D 完成前页面被覆盖，Host Cache Manager 会在每次查询命中后留出一段保护期。即使页面被淘汰，这段内存也要等保护期结束后才能复用。vLLM-GR 会检查 H2D 是否在保护期内完成。极少数情况下，如果传输超时，系统会重新计算受影响的前缀。
+
+![A 页直接复用本地 KV。B、C 两页按层执行异步 H2D，当前层的 attention 计算与后续层的 KV 传输可以并行。](/assets/figures/vllm-gr-production-serving/scheduler-host-kv-restore.svg)
+
+**从共享主机内存加载 KV 的开销。** 我们在单张 H20 上做了分档测试，每个 KV 页包含 128 个 token。命中的前缀长度相同时，相比直接命中本地 HBM，从共享主机内存加载 KV 的额外开销平均为每个 batch **0.27–3.85 ms**。
+
+以 batch size 为 4、每条请求包含 4K 个历史 token 为例。未命中前缀缓存时，EngineCore 处理一个 batch 平均需要 103.83 ms。历史序列全部命中共享主机内存时，平均耗时降至 37.75 ms，全部命中本地 HBM 时则为 33.91 ms。
+
+这里统计的是 EngineCore 处理整个 batch 的耗时，包括 prefill、beam search 解码和 Top-K。三个 SID 位置的 beam width 依次为 256、512 和 1,024。
+
+![单张 H20 上的 EngineCore 平均耗时。图中按历史序列长度（1K、4K）和 batch size（1 至 4）分组，以未命中缓存为基线，对比相同前缀命中率下本地 HBM 和共享主机内存的耗时。](/assets/figures/vllm-gr-production-serving/prefix-cache-latency.png)
 
 #### 服务稳定性
 
-缓存召回结果和复用前缀 KV 能够提高吞吐量，但服务也因此依赖缓存命中率，可能引入或加剧稳定性问题，尤其是在副本意外重启时。
+多级缓存提高了吞吐量，也让服务能承载的流量与缓存命中率密切相关。副本意外重启后，缓存需要重新预热。此时即使请求量不变，GPU 要做的计算也会陡增，服务很容易过载。
 
-我们通过两项措施保障缓存预热期间的召回服务可用性。
+为了在这段时间里维持召回服务，我们在 Batcher 和 Proxy 两处做了保护。
 
-1. **Batcher 过载保护。** Batcher 限制队列深度和等待时间，让 GPU Worker 在过载时仍能持续处理请求。每完成一个批次，缓存就能逐步得到补充。
-2. **Proxy 兜底。** 当 Batcher 拒绝请求或 RPC 调用失败时，Proxy 可以返回近线预先计算好的候选结果。恢复期间，Proxy 会对兜底查询限流，保护近线存储。
+1. **Batcher 过载保护。** Batcher 限制队列长度和请求等待时间，让 GPU 在过载时仍能持续处理请求。每完成一个 batch，就有一批召回结果和前缀 KV 可以供后续请求复用，缓存也随之逐步预热。
+2. **Proxy 近线兜底。** 如果 Batcher 拒绝了请求，或 RPC 调用失败，Proxy 可以返回近线预先计算好的候选结果。为了避免大量兜底请求压垮近线存储，Proxy 也会对这部分查询限流。
 
-在一次压测中，我们在峰值负载下同时重启了所有服务副本。整个恢复期间，计入近线兜底响应的整体请求成功率始终保持在较高水平。随着副本陆续恢复服务、缓存逐渐预热，兜底请求占比在几分钟内从接近 100% 降至接近零。
+压测时，我们在流量峰值同时重启了所有服务副本。计入近线兜底返回的结果后，整个恢复期间的请求成功率始终保持在较高水平。随着副本陆续恢复、缓存逐步预热，**走近线兜底的请求占比在几分钟内从接近 100% 降至接近零**。
 
 ### 3.4 模型与商品目录的在线热更新
 
-商品不断上架、下架，用于约束召回结果的前缀树（Trie）也需要及时更新。在服务持续处理请求的同时，Sidecar 可以分别对商品目录和模型的更新进行校验并使其生效。
+电商场景下，商品随时可能上架或下架，约束召回结果的前缀树（Trie）也要及时更新。我们通过 Sidecar 分别校验和更新模型权重与商品目录，两条更新流程可以独立执行。
 
-- **模型权重。** 各个 Worker 逐一加载新权重。每个 Worker 先等待在途请求处理完毕，再加载新权重并恢复服务。在此期间，其他 Worker 继续处理流量。
-- **商品目录 Trie。** 各个 Worker 在持续处理请求的同时并行更新 Trie。每个 Worker 都将新 Trie 加载到独立的缓冲区中，再通过原子操作切换到新缓冲区，延迟回收旧缓冲区，以保护仍在执行的 GPU 操作。
+- **模型权重滚动更新。** 每次只更新一个 Worker。这个 Worker 先处理完在途请求，再加载新权重，随后重新接收请求。其余 Worker 在此期间正常处理请求。
+- **商品目录 Trie 并行更新。** 所有 Worker 边处理请求边更新 Trie。每个 Worker 先把新 Trie 加载到独立的缓冲区，再通过原子操作切换到新 Trie。考虑到 GPU 上可能还有操作正在读取旧 Trie，Worker 会延迟回收旧缓冲区。
 
-文件系统、发布策略和单个 Worker 的更新流程均可插拔，便于 Sidecar 适配不同的存储后端和部署方式。
+我们把文件系统、发布策略和单个 Worker 的更新流程都做成了可插拔组件，便于适配不同的存储后端和部署方式。
 
 <div markdown="1" style="max-width: 560px; margin: 0 auto;">
 
-![模型权重采用滚动更新，Trie 采用并行在线更新。](/assets/figures/vllm-gr-production-serving/weight_update_sidecar_flow.svg)
+![模型权重逐个 Worker 滚动更新，商品目录 Trie 在所有 Worker 上并行更新。](/assets/figures/vllm-gr-production-serving/weight_update_sidecar_flow.svg)
 
 </div>
 
-**更新期间的缓存一致性。** 滚动更新期间，不同 Worker 可能暂时运行不同版本的模型。
+**更新期间的缓存一致性。** 滚动更新时，一部分 Worker 已经加载了新权重，另一部分还在用旧权重处理请求。三层缓存分别按以下方式处理版本切换。
 
-- **结果缓存。** 缓存条目的版本由模型权重版本和 Trie 版本共同决定。任一版本发生变化后，Batcher 一旦感知到新版本，旧的缓存结果就会失效。
-- **本地 HBM KV 缓存。** 每个 Worker 在重新加载权重前清空本地 KV 缓存。
-- **共享主机内存 KV 缓存。** KV 条目按模型权重版本划分命名空间，新旧版本可以安全共存。
+- **结果缓存。** 模型权重版本和 Trie 版本共同决定结果缓存的版本。只要其中一个发生变化，Batcher 感知到新版本后，旧的缓存结果就不再命中。
+- **本地 HBM KV 缓存。** Worker 在加载新权重前清空本地 KV 缓存。
+- **共享主机内存 KV 缓存。** 不同版本的模型权重对应不同的缓存命名空间。新旧版本的 KV 可以同时保留，各个 Worker 只会命中对应版本的 KV。
 
 ## 4. 生产实践中的推理效率
 
-**GPU 利用率。** 我们在 H20 上回放生产请求进行压测。GPU 利用率平均为 **86.1%**，SM 活跃度为 **77.6%**，Tensor Core 活跃度为 **56.2%**，服务延迟保持在预算范围内。由于线上流量在一天中不断波动，生产环境的利用率通常略低于压测结果。
+**GPU 利用率。** 我们在 H20 上回放线上请求进行压测。在满足服务延迟要求的前提下，平均 GPU 利用率达到 **86.1%**，SM 活跃度为 **77.6%**，Tensor Core 活跃度为 **56.2%**。实际线上流量有峰有谷，GPU 利用率通常会比压测时略低。
 
-**缓存复用。** 在不同地区和推荐场景中，Batcher 的结果缓存可以直接响应 **30%–50% 的请求**，无需运行模型。对于进入推理引擎的请求，前缀缓存可以复用 **35%–60% 的输入 token**。假设结果缓存命中与未命中的请求输入长度相近，我们估计，两级缓存合计能让 **55%–80% 的输入 token** 免于预填充计算。
+**缓存复用。** 在不同地区和推荐场景中，**30%–50% 的请求**可以直接命中 Batcher 的结果缓存，跳过模型推理。剩余请求进入引擎后，还有 **35%–60% 的输入 token** 可以复用前缀 KV。
+
+这两个命中率不能直接相加。前者按请求数统计，后者按输入 token 数统计。假设命中和未命中结果缓存的请求平均输入长度相近，按上述比例估算，两级缓存合计可省去 **55%–80% 的输入 token** 对应的 prefill 计算。
 
 ## 5. 后续计划
 
-本文介绍的部分设计（主要是共享主机内存缓存和 Batcher）已在我们的生产分支上运行。我们正在推进这些功能合入 vLLM-GR 主干。在此期间，OneTrans 的部署实践可以为同样需要在缓存局部性、批处理和尾延迟之间做取舍的团队提供参考。欢迎在 [vLLM-GR 2027 年第一季度路线图讨论](https://github.com/vllm-project/vllm-gr/issues/578)中分享你的推理服务负载特点，以及对后续工作优先级的建议。
+共享主机内存缓存和 Batcher 已在生产分支上线。我们正在推进这两项功能合入 vLLM-GR 主干。对于同样需要在缓存复用、组批效率和尾延迟之间做取舍的团队，OneTrans 的在线部署方案可以作为参考。
+
+欢迎参与 [vLLM-GR 2027 年第一季度路线图讨论](https://github.com/vllm-project/vllm-gr/issues/578)，分享你的推理场景，以及希望我们优先解决的问题。
