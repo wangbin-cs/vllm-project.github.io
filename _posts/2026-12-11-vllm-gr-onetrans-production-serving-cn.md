@@ -1,6 +1,6 @@
 ---
 layout: post
-title: "vLLM-GR 如何支撑 TikTok OneTrans 的在线推理"
+title: "vLLM-GR in Production: Serving OneTrans at TikTok"
 author: "TikTok-Global E-commerce + vLLM-GR Team"
 summary: "以 TikTok 电商的 OneTrans 在线召回为例，介绍 vLLM-GR 在推理链路、组批、缓存和模型热更新上的设计。"
 image: /assets/figures/2026-11-24-vllm-gr-announcement/vLLM-GR.jpg
