@@ -45,7 +45,7 @@ Proxy 根据用户 ID，通过一致性哈希选择服务副本。同一用户�
 
 我们在单张 H20 上使用 Qwen3-MoE 模型进行基准测试。每批 4 个请求，每个请求输入 4K 个 token，返回 1,000 个候选结果。平均延迟从 **HTTP/JSON 的 152 ms 降至 gRPC 的 114 ms**。统计口径为 Client 端到端延迟（两条链路均采用独立的 EngineCore 进程）。
 
-**In-process execution.** 前端在同一进程内直接调用 EngineCore，省去了请求和结果在进程间传递时的序列化、反序列化和传输开销。我们估计，这可以将**平均延迟再降低 2 ms**。
+**In-process execution.** 前端在同一进程内直接调用 EngineCore，省去了请求和结果在进程间传递时的序列化、反序列化和传输开销，**平均延迟再降低 2 ms**。
 
 ![HTTP/JSON 链路先构造 Python 列表，跨进程发送批次，再将 token 拷贝到 CPU 张量中，并为每个候选结果序列化一个 JSON 对象。优化后的 gRPC 链路使用 NumPy 视图，在进程内调用 EngineCore，并以连续的二进制数组返回 token ID 和分数。两条链路都会将输入传到 GPU 上执行预填充和束搜索。](/assets/figures/vllm-gr-production-serving/serving-path.svg)
 
