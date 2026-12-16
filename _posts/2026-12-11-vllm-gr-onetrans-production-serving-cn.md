@@ -173,6 +173,6 @@ OneTrans 将用户的每次交互编码成一段 token 序列，前面是描述�
 
 ## 5. 后续计划
 
-Shared host RAM 缓存和 Batcher 已在生产分支上线。我们正在推进这两项功能合入 vLLM-GR 主干。对于同样需要在缓存复用、组批效率和尾延迟之间做取舍的团队，OneTrans 的在线部署方案可以作为参考。
+Shared host RAM 缓存和 Batcher 目前仍在 in-house 生产分支上运行。我们正在推进这两项功能合入 vLLM-GR 主干。对于同样需要在缓存复用、组批效率和尾延迟之间做取舍的团队，OneTrans 的在线部署方案可以作为参考。
 
 欢迎参与 [vLLM-GR 2027 年第一季度路线图讨论](https://github.com/vllm-project/vllm-gr/issues/578)，分享你的推理场景，以及希望我们优先解决的问题。
