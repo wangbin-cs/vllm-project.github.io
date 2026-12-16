@@ -19,11 +19,11 @@ tags:
 
 TikTok 电商通过同一个 **OneTrans** 基础模型，统一召回商品、短视频和直播三类内容。给定用户的历史行为和当前请求的上下文，OneTrans 会召回一批候选，交给下游排序。下文以商品 SID 召回为例。
 
-OneTrans 将用户的每次交互编码成一段 token 序列，前面是描述交互上下文的 token，后面是商品的语义 ID（Semantic ID，简称 SID）。模型采用六层 Decoder-only Transformer，训练目标是预测序列中的下一个 token。业务侧还可以在输入中加入一个 CoT token，用来指定召回目标，比如侧重相关性，或鼓励用户探索新内容。
+OneTrans 将用户的每次交互编码成一段 token 序列，前面是描述交互上下文的 token，后面是商品的语义 ID（Semantic ID，简称 SID）。模型采用 Decoder-only Transformer，训练目标是预测序列中的下一个 token。业务侧还可以在输入中加入一个 CoT token，用来指定召回目标，比如侧重相关性，或鼓励用户探索新内容。
 
-![OneTrans 的输入和模型结构。每次交互包含上下文 token 和商品 SID，业务侧可在请求中加入 CoT token。六层解码器均采用分组查询注意力和稀疏 MoE，模型还配有三个 SID 输出头。](/assets/figures/vllm-gr-production-serving-cn/onetrans.svg)
+![OneTrans 的输入和模型结构。每次交互包含上下文 token 和商品 SID，业务侧可在请求中加入 CoT token。解码器采用分组查询注意力和稀疏 MoE，模型还配有三个 SID 输出头。](/assets/figures/vllm-gr-production-serving-cn/onetrans.svg)
 
-一个典型的负载包含 **约 4,000 个输入 token**。OneTrans 先对历史序列做一次 prefill，再通过 beam search 生成商品 SID。每个 SID 只有三个 token，但每一步都会保留大量候选路径。因此，只需三步解码，就能召回 **约 1,000 个符合商品目录约束的候选**，并给出各自的分数。
+一个典型的负载包含 **几千个输入 token**。OneTrans 先对历史序列做一次 prefill，再通过 beam search 生成商品 SID。每个 SID 只有三个 token，但每一步都会保留大量候选路径。因此，只需三步解码，就能召回 **约 1,000 个符合商品目录约束的候选**，并给出各自的分数。
 
 ## 2. 整体在线推理架构
 
@@ -78,7 +78,7 @@ OneTrans 将用户的每次交互编码成一段 token 序列，前面是描述�
 
 </div>
 
-*压测使用 1 个 Proxy 和 4 个 Batcher，每个 Batcher 对应 1 张 GPU。生产环境中，上游超时时间为 200 ms。*
+*压测使用 1 个 Proxy 和 4 个 Batcher，每个 Batcher 对应 1 张 GPU。线上服务有严格的上游超时限制。*
 
 ### 3.3 多级缓存
 
