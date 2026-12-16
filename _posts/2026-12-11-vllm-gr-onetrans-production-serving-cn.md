@@ -49,7 +49,7 @@ Proxy 根据用户 ID，通过一致性哈希选择服务副本。同一用户�
 
 ![HTTP/JSON 链路先构造 Python 列表，跨进程发送批次，再将 token 拷贝到 CPU 张量中，并为每个候选结果序列化一个 JSON 对象。优化后的 gRPC 链路使用 NumPy 视图，在进程内调用 EngineCore，并以连续的二进制数组返回 token ID 和分数。两条链路都会将输入传到 GPU 上执行预填充和束搜索。](/assets/figures/vllm-gr-production-serving/serving-path.svg)
 
-### 3.2 高效批处理与过载保护
+### 3.2 高效组批和过载保护
 
 #### 高效批处理
 
