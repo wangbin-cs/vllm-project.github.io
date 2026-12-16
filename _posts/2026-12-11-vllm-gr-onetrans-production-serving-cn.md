@@ -31,7 +31,7 @@ OneTrans 将用户的每次交互编码成一段 token 序列，前面是描述�
 
 收到请求后，Proxy 根据用户 ID 做一致性哈希，尽量把同一用户的请求发往同一个服务副本，方便复用已缓存的召回结果和前缀 KV。如果首选副本负载过高，Proxy 会在限定的流量比例内做二次负载均衡。如果 Batcher 因过载拒绝请求，或 RPC 调用失败，Proxy 还可以用近线任务提前算好的候选结果兜底。
 
-每个服务副本部署一个 Batcher，每张 GPU 上运行一个 vLLM-GR Worker。Batcher 先查结果缓存，命中就直接返回。未命中的请求由 Batcher 组批，交给空闲的 Worker 执行。同一用户的请求即使落在副本内的不同 GPU 上，也能通过共享主机内存复用 KV cache block。
+每个服务副本部署一个 Batcher，每张 GPU 上运行一个 vLLM-GR Worker。Batcher 先查结果缓存，命中就直接返回。未命中的请求由 Batcher 组批，交给空闲的 Worker 执行。同一用户的请求即使落在副本内的不同 GPU 上，也能通过 Shared host RAM 复用 KV cache block。
 
 ## 3. 在线推理的关键设计
 
@@ -104,12 +104,12 @@ OneTrans 将用户的每次交互编码成一段 token 序列，前面是描述�
 
 因此，我们只在副本层面做一致性哈希。副本内的 GPU 共享请求队列，哪张卡先空闲，就由哪张卡处理下一个 batch。这样一来，同一用户的两次请求就可能落在不同的 GPU 上。我们的生产环境中，每个副本部署在一台多卡服务器上，GPU 通过 PCIe 连接，卡间没有 NVLink。为了让不同 GPU 复用同一份 KV，我们在主机内存中增加了一层共享缓存。
 
-**本地 HBM 和共享主机内存。** 每张 GPU 在本地 HBM 中缓存热点 KV cache block。同一台服务器上的所有 Worker 映射同一段共享内存，用来存放各个 Worker 写入的完整 KV 页。
+**本地 HBM 和 Shared host RAM。** 每张 GPU 在本地 HBM 中缓存热点 KV cache block。同一台服务器上的所有 Worker 映射同一段共享内存，用来存放各个 Worker 写入的完整 KV 页。
 
 - **写入。** Worker 的后台线程先向 Host Cache Manager 申请空间，再把 KV 从 HBM 异步拷贝到共享内存。拷贝完成后，后台线程提交写入。
 - **读取。** 其他 Worker 向 Host Cache Manager 查询前缀。命中后，Worker 根据返回的偏移量，在自己的地址空间中定位对应的 KV 页，再将数据拷贝到本地 HBM。
 
-![Host Cache Manager 负责分配空间和返回页面偏移量。各个 Worker 直接在共享主机内存和本地 HBM 之间读写 KV。](/assets/figures/vllm-gr-production-serving/hostram.svg)
+![Host Cache Manager 负责分配空间和返回页面偏移量。各个 Worker 直接在 Shared host RAM 和本地 HBM 之间读写 KV。](/assets/figures/vllm-gr-production-serving/hostram.svg)
 
 **调度器只等查询结果。** 在典型的 LLM 推理场景下，vLLM 可以把 KV 加载放到后台，等数据传输完成后再调度这条请求。实时召回对延迟更敏感，多等一轮调度的代价较高。
 
@@ -123,13 +123,13 @@ OneTrans 将用户的每次交互编码成一段 token 序列，前面是描述�
 
 ![A 页直接复用本地 KV。B、C 两页按层执行异步 H2D，当前层的 attention 计算与后续层的 KV 传输可以并行。](/assets/figures/vllm-gr-production-serving/scheduler-host-kv-restore.svg)
 
-**从共享主机内存加载 KV 的开销。** 我们在单张 H20 上做了分档测试，每个 KV 页包含 128 个 token。命中的前缀长度相同时，相比直接命中本地 HBM，从共享主机内存加载 KV 的额外开销平均为每个 batch **0.27–3.85 ms**。
+**从 Shared host RAM 加载 KV 的开销。** 我们在单张 H20 上做了分档测试，每个 KV 页包含 128 个 token。命中的前缀长度相同时，相比直接命中本地 HBM，从 Shared host RAM 加载 KV 的额外开销平均为每个 batch **0.27–3.85 ms**。
 
-以 batch size 为 4、每条请求包含 4K 个历史 token 为例。未命中前缀缓存时，EngineCore 处理一个 batch 平均需要 103.83 ms。历史序列全部命中共享主机内存时，平均耗时降至 37.75 ms，全部命中本地 HBM 时则为 33.91 ms。
+以 batch size 为 4、每条请求包含 4K 个历史 token 为例。未命中前缀缓存时，EngineCore 处理一个 batch 平均需要 103.83 ms。历史序列全部命中 Shared host RAM 时，平均耗时降至 37.75 ms，全部命中本地 HBM 时则为 33.91 ms。
 
 这里统计的是 EngineCore 处理整个 batch 的耗时，包括 prefill、beam search 解码和 Top-K。三个 SID 位置的 beam width 依次为 256、512 和 1,024。
 
-![单张 H20 上的 EngineCore 平均耗时。图中按历史序列长度（1K、4K）和 batch size（1 至 4）分组，以未命中缓存为基线，对比相同前缀命中率下本地 HBM 和共享主机内存的耗时。](/assets/figures/vllm-gr-production-serving/prefix-cache-latency.png)
+![单张 H20 上的 EngineCore 平均耗时。图中按历史序列长度（1K、4K）和 batch size（1 至 4）分组，以未命中缓存为基线，对比相同前缀命中率下本地 HBM 和 Shared host RAM 的耗时。](/assets/figures/vllm-gr-production-serving/prefix-cache-latency.png)
 
 #### 服务稳定性
 
@@ -161,7 +161,7 @@ OneTrans 将用户的每次交互编码成一段 token 序列，前面是描述�
 
 - **结果缓存。** 模型权重版本和 Trie 版本共同决定结果缓存的版本。只要其中一个发生变化，Batcher 感知到新版本后，旧的缓存结果就不再命中。
 - **本地 HBM KV 缓存。** Worker 在加载新权重前清空本地 KV 缓存。
-- **共享主机内存 KV 缓存。** 不同版本的模型权重对应不同的缓存命名空间。新旧版本的 KV 可以同时保留，各个 Worker 只会命中对应版本的 KV。
+- **Shared host RAM KV 缓存。** 不同版本的模型权重对应不同的缓存命名空间。新旧版本的 KV 可以同时保留，各个 Worker 只会命中对应版本的 KV。
 
 ## 4. 生产实践中的推理效率
 
@@ -173,6 +173,6 @@ OneTrans 将用户的每次交互编码成一段 token 序列，前面是描述�
 
 ## 5. 后续计划
 
-共享主机内存缓存和 Batcher 已在生产分支上线。我们正在推进这两项功能合入 vLLM-GR 主干。对于同样需要在缓存复用、组批效率和尾延迟之间做取舍的团队，OneTrans 的在线部署方案可以作为参考。
+Shared host RAM 缓存和 Batcher 已在生产分支上线。我们正在推进这两项功能合入 vLLM-GR 主干。对于同样需要在缓存复用、组批效率和尾延迟之间做取舍的团队，OneTrans 的在线部署方案可以作为参考。
 
 欢迎参与 [vLLM-GR 2027 年第一季度路线图讨论](https://github.com/vllm-project/vllm-gr/issues/578)，分享你的推理场景，以及希望我们优先解决的问题。
