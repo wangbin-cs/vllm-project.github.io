@@ -11,7 +11,7 @@ tags:
   - performance
 ---
 
-在[上一篇博客](https://vllm.ai/blog/2026-11-24-vllm-gr-announcement)中，我们介绍了面向生成式推荐的推理引擎 vLLM-GR。本文以 TikTok 电商的 OneTrans 在线召回为例，介绍我们在 vLLM-GR 中为搜推场景做的几项关键设计。
+在[上一篇博客](https://vllm.ai/blog/2026-11-24-vllm-gr-announcement)中，我们介绍了面向生成式推荐的推理引擎 vLLM-GR。本文以 TikTok 电商的 OneTrans 在线召回为例，介绍我们在 vLLM-GR 中为在线搜推场景做的几项关键设计。
 
 为了在严格的延迟约束下提高吞吐量，我们优化了前端与推理引擎之间的数据传输，通过组批提高 GPU 利用率，并结合请求路由和多级缓存减少重复计算。文章还会介绍过载保护、近线兜底，以及模型权重和商品目录的在线热更新。
 
