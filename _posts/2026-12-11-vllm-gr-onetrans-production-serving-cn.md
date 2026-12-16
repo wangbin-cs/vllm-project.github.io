@@ -21,7 +21,7 @@ OneTrans 将用户的每次交互编码为一组上下文 token，后面紧跟�
 
 ![OneTrans 的输入包含上下文 token、SID token 和可选的 CoT token。六层解码器均采用分组查询注意力和稀疏 MoE，模型还配有三个 SID 输出头。](/assets/figures/vllm-gr-production-serving/onetrans.svg)
 
-一个典型请求包含**约 4,000 个输入 token**。OneTrans 只需对历史序列做一次预填充（prefill），随后用较大的束宽进行束搜索（beam search），只需生成 SID 的三个 token，就能返回**约 1,000 个带分数且符合商品目录约束的候选结果**。
+一个典型请求包含**约 4,000 个输入 token**。OneTrans 只需对历史序列做一次预填充（prefill），随后用较大的束宽进行束搜索（beam search），生成 SID 的三个 token，返回**约 1,000 个带分数且符合商品目录约束的候选结果**。
 
 ## 2. 生产环境中的在线推理架构
 
