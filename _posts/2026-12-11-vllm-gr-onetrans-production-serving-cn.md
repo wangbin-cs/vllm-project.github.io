@@ -1,6 +1,6 @@
 ---
 layout: post
-title: "vLLM-GR 在 TikTok 的生产实践：OneTrans 在线推理系统设计"
+title: "vLLM-GR 如何支撑 TikTok OneTrans 的在线推理"
 author: "TikTok-Global E-commerce + vLLM-GR Team"
 summary: "介绍 TikTok 如何使用 vLLM-GR 为 OneTrans 提供实时商品召回服务，以及其中的关键设计。"
 image: /assets/figures/2026-11-24-vllm-gr-announcement/vLLM-GR.jpg
