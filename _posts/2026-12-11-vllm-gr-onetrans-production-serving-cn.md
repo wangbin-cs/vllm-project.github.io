@@ -119,7 +119,7 @@ OneTrans 将用户的每次交互编码成一段 token 序列，前面是描述�
 
 每层计算只需等待本层的 KV 就绪。第一层的 KV 就绪后，GPU 随即开始计算新增 token 在第一层的 attention，同时继续拷贝后续层的 KV。对于支持 CUDA Graph 的 prefill 输入 shape，逐层等待机制在 CUDA Graph replay 时同样生效。
 
-为避免 H2D 完成前页面被覆盖，Host Cache Manager 会在每次查询命中后留出一段保护期。即使页面被淘汰，这段内存也要等保护期结束后才能复用。vLLM-GR 会检查 H2D 是否在保护期内完成。极少数情况下，如果传输超时，系统会重新计算受影响的前缀。
+为避免 H2D 完成前页面被覆盖，Host Cache Manager 会在每次查询命中后留出一段保护期。即使页面被淘汰，这段内存也要等保护期结束后才能复用。vLLM-GR 会检查 H2D 是否在保护期内完成。非预期情况下，如果传输超时，系统会重新计算受影响的前缀。
 
 ![A 页直接复用本地 KV。B、C 两页按层执行异步 H2D，当前层的 attention 计算与后续层的 KV 传输可以并行。](/assets/figures/vllm-gr-production-serving/scheduler-host-kv-restore.svg)
 
