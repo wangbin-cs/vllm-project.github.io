@@ -96,13 +96,13 @@ Proxy 根据用户 ID，通过一致性哈希选择服务副本。同一用户�
 
 **本地 HBM 与共享主机内存。** 每张 GPU 将热点 KV cache block 保存在本地 HBM 中。主机上的共享缓存保存同一台主机内各个 Worker 写入的完整前缀页。所有 Worker 都映射同一段共享内存。后台写入线程先预留空间，再从 GPU 显存拷贝 KV，拷贝完成后提交写入。其他 Worker 随后就可以查询该前缀，利用返回的偏移量，在各自的共享内存映射中定位对应的页面。
 
-![所有 GPU Worker 都映射同一段主机内存。缓存管理器为读写操作提供页面偏移量，Worker 直接在主机内存和 HBM 之间传输 KV。](/assets/figures/vllm-gr-production-serving/hostram.svg)
+![所有 GPU Worker 都映射同一段主机内存。Host Cache Manager 为读写操作提供页面偏移量，Worker 直接在主机内存和 HBM 之间传输 KV。](/assets/figures/vllm-gr-production-serving/hostram.svg)
 
 **调度时查询前缀。** 在典型的 LLM 推理场景中，vLLM 可以在后台恢复 KV，等传输完成后再调度请求。实时召回的延迟预算很难容纳额外一轮调度。检查本地 HBM 后，调度器只需短暂阻塞，查询主机缓存中匹配的块 ID（chunk ID）及其偏移量。随后，Worker 在同一次预填充中逐层异步恢复 KV。
 
 **逐层异步恢复。** 在下图的例子中，页面 A 已在 HBM 中，页面 B 和 C 位于共享主机内存中。Worker 在专用的 CUDA 流上逐层拷贝 B 和 C 的 KV。第一层的 KV 就绪后，Worker 就可以对新增后缀执行注意力计算，同时继续传输后续各层的 KV。对于支持 CUDA Graph 的预填充输入形状，重放计算图时也会保留相同的逐层等待机制。
 
-为了保护异步读取操作，每次查询后，缓存管理器都会留出一段短暂的保护期。即使页面被淘汰，对应的内存也要等保护期结束后才能复用。vLLM-GR 会检查传输是否在安全时间窗口内完成。如果发生极少见的超时，系统会重新计算受影响的前缀。
+为了保护异步读取操作，每次查询后，Host Cache Manager 都会留出一段短暂的保护期。即使页面被淘汰，对应的内存也要等保护期结束后才能复用。vLLM-GR 会检查传输是否在安全时间窗口内完成。如果发生极少见的超时，系统会重新计算受影响的前缀。
 
 ![页面 A 命中本地 HBM。Worker 在计算新增后缀的注意力时，逐层从共享主机内存恢复页面 B 和 C 的 KV。](/assets/figures/vllm-gr-production-serving/scheduler-host-kv-restore.svg)
 
