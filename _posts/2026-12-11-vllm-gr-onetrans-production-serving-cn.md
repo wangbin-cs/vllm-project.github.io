@@ -23,7 +23,7 @@ OneTrans 将用户的每次交互编码为一组上下文 token，后面紧跟�
 
 一个典型请求包含**约 4,000 个输入 token**。OneTrans 只需对历史序列做一次预填充（prefill），随后用较大的束宽进行束搜索（beam search），生成 SID 的三个 token，返回**约 1,000 个带分数且符合商品目录约束的候选结果**。
 
-## 2. 生产环境中的在线推理架构
+## 2. 整体在线推理架构
 
 ![在线 SID 召回架构包含多 GPU 服务副本、共享缓存、近线兜底，以及负责更新模型和商品目录的 Sidecar。](/assets/figures/vllm-gr-production-serving/online_serving.svg)
 
