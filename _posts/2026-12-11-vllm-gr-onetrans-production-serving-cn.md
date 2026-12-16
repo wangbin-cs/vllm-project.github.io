@@ -149,7 +149,7 @@ OneTrans 将用户的每次交互编码成一段 token 序列，前面是描述�
 - **Checkpoint 滚动更新。** 每次只更新一个 Worker。这个 Worker 先处理完在途请求，再加载新版本的 Checkpoint，随后重新接收请求。其余 Worker 在此期间正常处理请求。
 - **Trie 树并行更新。** 所有 Worker 在处理请求的同时并行更新 Trie 树。每个 Worker 先把新版 Trie 树加载到独立的缓冲区，再原子切换到新缓冲区。由于 GPU 上的在途请求可能仍在读取旧版 Trie 树，Worker 会延迟回收旧缓冲区。
 
-我们把文件系统、发布策略和单个 Worker 的更新流程都做成了可插拔组件，便于适配不同的存储后端和部署方式。
+我们将 File system、Update Mode 和 Update Process 设计为可插拔组件，便于适配不同的存储后端和部署方式。
 
 <div markdown="1" style="max-width: 560px; margin: 0 auto;">
 
